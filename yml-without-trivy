@@ -1,0 +1,112 @@
+
+name: Build and Deploy to ECS (int)
+
+on:
+  push:
+    paths: 
+      - 'backend_mr/**'
+      - '**int-mrecho.yml'
+    branches: 
+      - int_ecs
+
+permissions:
+  id-token: write
+  contents: read
+
+env:   
+  AWS_REGION: eu-central-1
+  ECR_REPO_NAME: int-mr-echo
+  ECS_REGISTRY_IMAGE: 135808941003.dkr.ecr.eu-central-1.amazonaws.com/int-mr-echo
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install dependencies for AWS STS + JQ
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y buildah jq curl
+
+      - name: Request GitHub OIDC Token
+        id: oidc-token
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const token = await core.getIDToken("sts.amazonaws.com");
+            core.setSecret(token);
+            core.exportVariable("GITHUB_OIDC_TOKEN", token);
+
+      - name: Assume IAM Role using Web Identity
+        run: |
+          CREDS=$(aws sts assume-role-with-web-identity \
+            --role-arn arn:aws:iam::135808941003:role/oidcgithub \
+            --role-session-name github-actions-session \
+            --web-identity-token "$GITHUB_OIDC_TOKEN" \
+            --region $AWS_REGION \
+            --output json)
+
+          mkdir -p ~/.aws
+
+          cat <<EOF > ~/.aws/credentials
+          [default]
+          aws_access_key_id=$(echo "$CREDS" | jq -r '.Credentials.AccessKeyId')
+          aws_secret_access_key=$(echo "$CREDS" | jq -r '.Credentials.SecretAccessKey')
+          aws_session_token=$(echo "$CREDS" | jq -r '.Credentials.SessionToken')
+          EOF
+
+      - name: Verify ECS Clusters
+        run: |
+          echo "AWS CLI identity:"
+          aws sts get-caller-identity --region $AWS_REGION
+          echo "List ECS Clusters:"
+          aws ecs list-clusters --region $AWS_REGION
+
+      - name: Ensure ECR Repository Exists
+        run: |
+          if ! aws ecr describe-repositories --repository-names "$ECR_REPO_NAME" --region $AWS_REGION 2>/dev/null; then
+            echo "ECR repository not found. Creating..."
+            aws ecr create-repository \
+              --repository-name "$ECR_REPO_NAME" \
+              --image-scanning-configuration scanOnPush=true \
+              --region $AWS_REGION
+          else
+            echo "ECR repository '$ECR_REPO_NAME' already exists."
+          fi
+
+      - name: Build and Push Image with Buildah (short SHA and latest if HEAD)
+        run: |
+          SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
+          BRANCH_NAME=$(echo "${GITHUB_REF}" | sed 's|refs/heads/||')
+          REMOTE_HEAD_SHA=$(git ls-remote origin "refs/heads/${BRANCH_NAME}" | cut -f1)
+
+          IMAGE_NAME="${ECS_REGISTRY_IMAGE}"
+
+          # Login to ECR
+          aws ecr get-login-password --region $AWS_REGION | buildah login --username AWS --password-stdin $IMAGE_NAME
+
+          # Build the image
+          buildah bud -f backend_mr/Dockerfile -t $IMAGE_NAME:$SHORT_SHA backend_mr
+
+          # If this is the latest commit on branch, also tag as 'latest'
+          if [ "$GITHUB_SHA" = "$REMOTE_HEAD_SHA" ]; then
+            buildah tag $IMAGE_NAME:$SHORT_SHA $IMAGE_NAME:latest
+          fi
+
+          # Push images
+          buildah push $IMAGE_NAME:$SHORT_SHA docker://$IMAGE_NAME:$SHORT_SHA
+          if [ "$GITHUB_SHA" = "$REMOTE_HEAD_SHA" ]; then
+            buildah push $IMAGE_NAME:latest docker://$IMAGE_NAME:latest
+          fi
+
+
+      - name: Force ECS Service Redeploy (dev)
+        run: |
+          aws ecs update-service \
+            --cluster int-cluster \
+            --service int-mr-echo-td-service \
+            --force-new-deployment \
+            --region $AWS_REGION

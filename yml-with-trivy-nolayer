@@ -1,0 +1,134 @@
+
+
+name: Build, Scan, and Deploy to ECS (UAT)
+
+on:
+  push:
+    paths:
+      - 'backend/**'
+      - '**dev-ecs.yml'
+    branches:
+      - dev_ecs
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: eu-central-1
+  ECR_REPO_NAME: gen-ai-bion-dev-ecs
+  ECS_REGISTRY_IMAGE: 135808941003.dkr.ecr.eu-central-1.amazonaws.com/gen-ai-bion-dev-ecs
+ 
+jobs:
+  deploy:
+    runs-on: ubuntu-latest-eu-vnet
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+         
+     
+      - name: Install latest Trivy
+        run: |
+         set -e
+
+         # Fetch latest release tag
+         LATEST=$(curl -s https://api.github.com/repos/aquasecurity/trivy/releases/latest | jq -r '.tag_name')
+         echo "Latest Trivy version: $LATEST"
+
+         # Install Trivy using the tag
+         curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
+         | sudo sh -s -- -b /usr/local/bin "$LATEST"
+
+         trivy --version
+
+      - name: Request GitHub OIDC Token
+        id: oidc-token
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const token = await core.getIDToken("sts.amazonaws.com");
+            core.setSecret(token);
+            core.exportVariable("GITHUB_OIDC_TOKEN", token);
+
+      - name: Assume IAM Role using Web Identity
+        run: |
+          CREDS=$(aws sts assume-role-with-web-identity \
+            --role-arn arn:aws:iam::135808941003:role/oidcgithub \
+            --role-session-name github-actions-session \
+            --web-identity-token "$GITHUB_OIDC_TOKEN" \
+            --region $AWS_REGION \
+            --output json)
+
+          mkdir -p ~/.aws
+          cat <<EOF > ~/.aws/credentials
+          [default]
+          aws_access_key_id=$(echo "$CREDS" | jq -r '.Credentials.AccessKeyId')
+          aws_secret_access_key=$(echo "$CREDS" | jq -r '.Credentials.SecretAccessKey')
+          aws_session_token=$(echo "$CREDS" | jq -r '.Credentials.SessionToken')
+          EOF
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity --region $AWS_REGION
+
+      - name: Login to Amazon ECR
+        run: |
+          aws ecr get-login-password --region $AWS_REGION | docker login \
+            --username AWS \
+            --password-stdin ${{ env.ECS_REGISTRY_IMAGE }}
+
+      #  Build Docker Image
+      - name: Build Docker Image
+        run: |
+          SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
+          docker build -t $ECS_REGISTRY_IMAGE:$SHORT_SHA backend
+
+
+      #  2. Scan built image for vulnerabilities
+      - name: Trivy Scan Before Push
+        run: |
+          echo "Scanning code with lightweight DB..."
+          trivy fs backend \
+             --severity HIGH,CRITICAL \
+             --exit-code 1 \
+             --pkg-types os,library \
+             --no-progress \
+             --light
+
+
+      #  3. Save and Upload Trivy Report
+      - name: Save Trivy Report
+        if: always()
+        run: |
+          trivy fs backend --format json -o trivy-report.json --severity HIGH,CRITICAL || true
+
+      - name: Upload Trivy Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report
+          path: trivy-report.json
+
+      # Push Image to ECR
+      - name: Push Docker Image to ECR
+        run: |
+          SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
+          BRANCH_NAME=$(echo "${GITHUB_REF}" | sed 's|refs/heads/||')
+          REMOTE_HEAD_SHA=$(git ls-remote origin "refs/heads/${BRANCH_NAME}" | cut -f1)
+
+          docker push $ECS_REGISTRY_IMAGE:$SHORT_SHA
+
+          if [ "$GITHUB_SHA" = "$REMOTE_HEAD_SHA" ]; then
+            docker tag $ECS_REGISTRY_IMAGE:$SHORT_SHA $ECS_REGISTRY_IMAGE:latest
+            docker push $ECS_REGISTRY_IMAGE:latest
+          fi
+
+      # 🔁 Force ECS Redeployment
+      - name: Force ECS Service Redeploy (UAT)
+        run: |
+          aws ecs update-service \
+            --cluster Biontech-gen-dev \
+            --service bion-dev-td-backend-service \
+            --force-new-deployment \
+            --region $AWS_REGION
+

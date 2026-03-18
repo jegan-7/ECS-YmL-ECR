@@ -1,0 +1,149 @@
+name: Build and Deploy to ECS (UAT)
+
+on:
+  push:
+    paths:
+      - 'agentOlympusFrontend/**'
+      - '**main.yml'
+      - '.trivyignore'
+    branches:
+      - main_fe
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: eu-central-1
+  ECR_REPO_NAME: biontech-prd-frontend-ecr
+  ECS_REGISTRY_IMAGE: 135808941003.dkr.ecr.eu-central-1.amazonaws.com/biontech-prd-frontend-ecr
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+     
+      - name: Install latest Trivy
+        run: |
+         set -e
+
+         # Fetch latest release tag
+         LATEST=$(curl -s https://api.github.com/repos/aquasecurity/trivy/releases/latest | jq -r '.tag_name')
+         echo "Latest Trivy version: $LATEST"
+
+         # Install Trivy using the tag
+         curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
+         | sudo sh -s -- -b /usr/local/bin "$LATEST"
+
+         trivy --version
+
+      - name: Request GitHub OIDC Token
+        id: oidc-token
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const token = await core.getIDToken("sts.amazonaws.com");
+            core.setSecret(token);
+            core.exportVariable("GITHUB_OIDC_TOKEN", token);
+
+      - name: Assume IAM Role using Web Identity
+        run: |
+          CREDS=$(aws sts assume-role-with-web-identity \
+            --role-arn arn:aws:iam::135808941003:role/oidcgithub \
+            --role-session-name github-actions-session \
+            --web-identity-token "$GITHUB_OIDC_TOKEN" \
+            --region $AWS_REGION \
+            --output json)
+
+          mkdir -p ~/.aws
+          cat <<EOF > ~/.aws/credentials
+          [default]
+          aws_access_key_id=$(echo "$CREDS" | jq -r '.Credentials.AccessKeyId')
+          aws_secret_access_key=$(echo "$CREDS" | jq -r '.Credentials.SecretAccessKey')
+          aws_session_token=$(echo "$CREDS" | jq -r '.Credentials.SessionToken')
+          EOF
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity --region $AWS_REGION
+
+      - name: Login to Amazon ECR
+        run: |
+          aws ecr get-login-password --region $AWS_REGION \
+          | docker login --username AWS --password-stdin $ECS_REGISTRY_IMAGE
+
+      #  Step 1: Build Docker Image using Buildah
+      - name: Build Docker Image
+        run: |
+          SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
+          IMAGE_SHA="${ECS_REGISTRY_IMAGE}:${SHORT_SHA}"
+
+          cd agentOlympusFrontend
+          echo "Building image $IMAGE_SHA"
+          buildah bud -f Dockerfile -t "$IMAGE_SHA" .
+
+      #  Step 2: Export and Scan Image with Trivy (before push)
+      - name: Scan Docker Image with Trivy (pre-push)
+        run: |
+          SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
+          IMAGE_SHA="${ECS_REGISTRY_IMAGE}:${SHORT_SHA}"
+
+          echo "Exporting $IMAGE_SHA as image.tar for scanning..."
+          buildah push "$IMAGE_SHA" "docker-archive:image.tar"
+
+          echo "Running Trivy scan on local image.tar"
+          trivy image --input image.tar \
+            --severity HIGH,CRITICAL \
+            --pkg-types os,library \
+            --exit-code 1 \
+            --no-progress \
+            --light
+
+      #  Step 3: Save Trivy Report
+      - name: Save Trivy Report
+        if: always()
+        run: |
+          trivy image --input image.tar \
+            --format json \
+            --output trivy-report.json \
+            --severity HIGH,CRITICAL || true
+
+      #  Step 4: Upload Trivy Report
+      - name: Upload Trivy Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report
+          path: trivy-report.json
+
+      #  Step 5: Push to Amazon ECR (only if scan passes)
+      - name: Push Image to Amazon ECR
+        run: |
+          SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
+          BRANCH_NAME=$(echo "${GITHUB_REF}" | sed 's|refs/heads/||')
+          REMOTE_HEAD_SHA=$(git ls-remote origin "refs/heads/${BRANCH_NAME}" | cut -f1)
+
+          IMAGE_SHA="${ECS_REGISTRY_IMAGE}:${SHORT_SHA}"
+          IMAGE_LATEST="${ECS_REGISTRY_IMAGE}:latest"
+
+          if [ "$GITHUB_SHA" = "$REMOTE_HEAD_SHA" ]; then
+            echo "Pushing both $IMAGE_SHA and $IMAGE_LATEST"
+            buildah push "$IMAGE_SHA"
+            buildah tag "$IMAGE_SHA" "$IMAGE_LATEST"
+            buildah push "$IMAGE_LATEST"
+          else
+            echo "Pushing only $IMAGE_SHA"
+            buildah push "$IMAGE_SHA"
+          fi
+
+      #  Step 6: ECS Service Redeploy
+      - name: Force ECS Service Redeploy (prd)
+        run: |
+          aws ecs update-service \
+            --cluster Biontech-prd-cluster \
+            --service Biontech-prd-frontend-service \
+            --force-new-deployment \
+            --region $AWS_REGION

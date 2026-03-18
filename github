@@ -1,0 +1,120 @@
+
+name: cm-agilisium
+slug: cm-agilisium
+description: ""
+parent: ""
+prefix: "cm-agilisium"
+children: []
+members:
+  #- user: jagatheeswari-ravi_biontech
+  #- user: sanjay-gowtham-chakkravarthy_biontech
+  - user: mohamed-atuf-amjadjaffer_biontech
+  - user: praveen-rajendiran_biontech
+  #- user: pandiyaraja-Muthuraja_biontech
+  - user: pavan-prakash_biontech
+  - user: jegan-moorthi_biontech
+  #- user: sumathi-gnanam_biontech
+  - user: raphael-teufel_biontech
+  - user: fadi-alrayes_biontech
+  - user: thorben-pollack_biontech
+  - user: yasin-findik_biontech
+  - user: alper-inecik_biontech
+  - user: manisha-iyer_biontech
+  #- user: venkatesan-palanivel_biontech
+  #- user: mithoon-nagarajan_biontech
+  #- user: jailakshmi-chandrasekhar_biontech
+  - user: kamakshi-gopalan_biontech
+  #- user: ashok-kumar-mohan_biontech
+  #- user: aravindh-sekar_biontech
+  #- user: harshita-ankit_biontech
+  #- user: muhammadfahis-shareef_biontech
+  #- user: daneshjanarthanan-c_biontech
+  #- user: girija-sagar-kalantre_biontech
+  #- user: harsath-kaliappa-thangavel_biontech
+  - user: nishaanth-singaravelan_biontech
+  - user: raajasekar-parasuraman_biontech
+  - user: suryaprakash-lakkireddy_biontech
+  - user: sreevijnya-menakur_biontech
+  - user: bharath-gunasekaran_biontech
+
+# repositories:
+#   cm-agilisium-genai:
+#     visibility: private
+#     settings:
+#       delete_branch_on_merge: false
+#       pull_request_resolution:
+#         merge_commit: true
+#     rulesets:
+#       protect-env-branches:
+#         target_type: branch
+#         targets:
+#           include:
+#             - refs/heads/main
+#         rules:
+#           permissions:
+#             restrict_deletion: true
+#             restrict_force_push: false
+#           commits:
+#             require_linear_history: false
+
+
+
+
+repositories:
+  cm-agilisium-genai:
+    visibility: private
+    settings:
+      delete_branch_on_merge: false
+      pull_request_resolution:
+        merge_commit: true
+
+    rulesets:
+
+      # # Existing backend/environment protection
+      protect-env-branches:
+        target_type: branch
+        targets:
+          include:
+            - refs/heads/uat_ecs
+            - refs/heads/prod
+        rules:
+          permissions:
+            restrict_deletion: false
+            restrict_force_push: false
+          commits:
+            require_linear_history: false
+      #     pull_requests:
+      #       required: true
+      #       required_approvals: 1
+      #       require_codeowner_review: true
+      #       require_review_of_most_recent_push: false
+      #       require_conversation_resolution: false
+
+      # Frontend branch protection
+      protect-frontend-branches:
+        target_type: branch
+        targets:
+          include:
+            - refs/heads/main_fe
+            - refs/heads/uat_fe
+        rules:
+          permissions:
+            restrict_deletion: false
+            restrict_force_push: false
+          commits:
+            require_linear_history: false
+          # pull_requests:
+          #   required: true
+          #   required_approvals: 1
+          #   require_codeowner_review: true
+          #   require_review_of_most_recent_push: false
+          #   require_conversation_resolution: false
+
+
+    secrets:
+      AWS_ACCESS_KEY_ID_DEV: "secrets/cm-agilisium_AWS_ACCESS_KEY_ID_DEV.kms"
+      AWS_REGION_DEV: "secrets/cm-agilisium_AWS_REGION_DEV.kms"
+      AWS_SECRET_ACCESS_KEY_DEV: "secrets/cm-agilisium_AWS_SECRET_ACCESS_KEY_DEV.kms"
+      DISTRIBUTION_ID_DEV: "secrets/cm-agilisium_DISTRIBUTION_ID_DEV.kms" 
+      S3_BUCKET_NAME_DEV: "secrets/cm-agilisium_S3_BUCKET_NAME_DEV.kms"
+

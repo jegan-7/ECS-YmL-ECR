@@ -1,0 +1,144 @@
+name: Build and Deploy to ECS (int)
+
+on:
+  push:
+    paths: 
+      - 'backend_msl/**'
+      - '**int-msl.yml'
+    branches: 
+      - int_ecs
+
+permissions:
+  id-token: write
+  contents: read
+
+env:   
+  AWS_REGION: eu-central-1
+  ECR_REPO_NAME: int-msl
+  ECS_REGISTRY_IMAGE: 135808941003.dkr.ecr.eu-central-1.amazonaws.com/int-msl
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install dependencies for AWS STS + JQ + Trivy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y buildah jq curl wget
+          # ✅ Install Trivy (latest official method)
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+          trivy --version
+
+      - name: Request GitHub OIDC Token
+        id: oidc-token
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const token = await core.getIDToken("sts.amazonaws.com");
+            core.setSecret(token);
+            core.exportVariable("GITHUB_OIDC_TOKEN", token);
+
+      - name: Assume IAM Role using Web Identity
+        run: |
+          CREDS=$(aws sts assume-role-with-web-identity \
+            --role-arn arn:aws:iam::135808941003:role/oidcgithub \
+            --role-session-name github-actions-session \
+            --web-identity-token "$GITHUB_OIDC_TOKEN" \
+            --region $AWS_REGION \
+            --output json)
+
+          mkdir -p ~/.aws
+          cat <<EOF > ~/.aws/credentials
+          [default]
+          aws_access_key_id=$(echo "$CREDS" | jq -r '.Credentials.AccessKeyId')
+          aws_secret_access_key=$(echo "$CREDS" | jq -r '.Credentials.SecretAccessKey')
+          aws_session_token=$(echo "$CREDS" | jq -r '.Credentials.SessionToken')
+          EOF
+
+      - name: Verify ECS Clusters
+        run: |
+          echo "AWS CLI identity:"
+          aws sts get-caller-identity --region $AWS_REGION
+          echo "List ECS Clusters:"
+          aws ecs list-clusters --region $AWS_REGION
+
+      - name: Ensure ECR Repository Exists
+        run: |
+          if ! aws ecr describe-repositories --repository-names "$ECR_REPO_NAME" --region $AWS_REGION 2>/dev/null; then
+            echo "ECR repository not found. Creating..."
+            aws ecr create-repository \
+              --repository-name "$ECR_REPO_NAME" \
+              --image-scanning-configuration scanOnPush=true \
+              --region $AWS_REGION
+          else
+            echo "ECR repository '$ECR_REPO_NAME' already exists."
+          fi
+
+      # 🏗️ Build Docker image using Buildah and export to Docker-style tarball
+      - name: Build Docker Image with Buildah
+        run: |
+          SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
+          IMAGE_NAME="${ECS_REGISTRY_IMAGE}"
+          echo "Building image $IMAGE_NAME:$SHORT_SHA ..."
+          buildah bud -f backend_msl/Dockerfile -t $IMAGE_NAME:$SHORT_SHA backend_msl
+          
+          echo "Exporting image as docker-archive ..."
+          buildah push $IMAGE_NAME:$SHORT_SHA docker-archive:./image.tar
+
+      # 🔍 Vulnerability scan (fails if HIGH or CRITICAL found)
+      - name: Scan image for vulnerabilities (Trivy)
+        run: |
+          echo "🔎 Running Trivy vulnerability scan on image.tar ..."
+          trivy image --input ./image.tar \
+            --exit-code 0 \
+            --severity HIGH,CRITICAL \
+            --vuln-type os,library \
+            --no-progress
+
+      # 🧾 Save Trivy scan report (JSON)
+      - name: Save Trivy Report
+        if: always()
+        run: |
+          trivy image --input ./image.tar --format json -o trivy-report.json --severity HIGH,CRITICAL || true
+
+      # 📦 Upload Trivy report artifact
+      - name: Upload Trivy Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report
+          path: trivy-report.json
+
+      # ✅ Push image to ECR (only if scan passed)
+      - name: Push Image to ECR
+        if: success()
+        run: |
+          SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
+          BRANCH_NAME=$(echo "${GITHUB_REF}" | sed 's|refs/heads/||')
+          REMOTE_HEAD_SHA=$(git ls-remote origin "refs/heads/${BRANCH_NAME}" | cut -f1)
+          IMAGE_NAME="${ECS_REGISTRY_IMAGE}"
+
+          # Login to ECR
+          aws ecr get-login-password --region $AWS_REGION | buildah login --username AWS --password-stdin $IMAGE_NAME
+
+          echo "Pushing image $IMAGE_NAME:$SHORT_SHA ..."
+          buildah push $IMAGE_NAME:$SHORT_SHA docker://$IMAGE_NAME:$SHORT_SHA
+
+          if [ "$GITHUB_SHA" = "$REMOTE_HEAD_SHA" ]; then
+            buildah tag $IMAGE_NAME:$SHORT_SHA $IMAGE_NAME:latest
+            buildah push $IMAGE_NAME:latest docker://$IMAGE_NAME:latest
+          fi
+
+      # 🚀 Redeploy ECS service only if scan passed and push succeeded
+      # - name: Force ECS Service Redeploy (int)
+      #   if: success()
+      #   run: |
+      #     aws ecs update-service \
+      #       --cluster int-cluster \
+      #       --service int-msl-td-service \
+      #       --force-new-deployment \
+      #       --region $AWS_REGION

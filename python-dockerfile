@@ -1,0 +1,52 @@
+
+# =========================
+# Stage 1: Builder
+# =========================
+FROM python:3.11-slim AS builder
+
+WORKDIR /app
+
+# Install system dependencies required to build Python packages
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    curl \
+    unzip \
+ && rm -rf /var/lib/apt/lists/*
+
+# Copy only requirements first to leverage Docker caching
+COPY requirements.txt .
+
+# Install dependencies into a local folder (for copying later)
+RUN pip install --no-cache-dir --upgrade pip \
+ && pip install --no-cache-dir --prefix=/install -r requirements.txt
+
+
+# =========================
+# Stage 2: Runtime
+# =========================
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# Install minimal system dependencies needed at runtime (for playwright/chromium)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    unzip \
+    fonts-liberation \
+    libnss3 \
+    libatk-bridge2.0-0 \
+    libxss1 \
+    libasound2 \
+ && rm -rf /var/lib/apt/lists/*
+
+# Copy installed Python packages from builder stage
+COPY --from=builder /install /usr/local
+
+# Copy your application code
+COPY . .
+
+# Expose port
+EXPOSE 8000
+
+# Run the app
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
